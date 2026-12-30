@@ -191,6 +191,8 @@
         <label>Tamanho do balão (%)<input type="number" id="inSize" min="8" max="30" step="1"></label>
         <label>Fresta do escudo (%)<input type="number" id="inGap" min="5" max="100" step="5"></label>
         <label>Vagas vazias na roda<input type="number" id="inEmpty" min="0" max="10" step="1"></label>
+        <label>Descanso do prêmio raro (min)<input type="number" id="inRest" min="0" max="240" step="5"></label>
+        <label>Máximo por live (0 = sem teto)<input type="number" id="inCap" min="0" max="10" step="1"></label>
       </div>
       <div id="odds" style="margin-top:11px"></div>
       <p class="note" style="margin:9px 0 0">Quanto menor a abertura, mais difícil. Balão maior não facilita sozinho: o que conta é a abertura e quantas vagas estão vazias. A fresta é o quanto do prêmio escudado fica exposto entre as chapas.</p>
@@ -241,7 +243,7 @@
     raro:     {scale:0.86, base:'#4dd4ff', deep:'#0d5a7d', fill:'#4dd4ff', name:'RARO'},
     epico:    {scale:0.72, base:'#b57aff', deep:'#4b1f86', fill:'#b57aff', name:'ÉPICO'},
     vazio:    {scale:1.05, base:'#9aa5b8', deep:'#39415a', fill:'#9aa5b8', name:'VAZIO'},
-    lendario: {scale:0.60, base:'#ffc53d', deep:'#8a5600', fill:'#ffc53d', name:'LENDÁRIO'}
+    lendario: {scale:0.50, base:'#ffc53d', deep:'#8a5600', fill:'#ffc53d', name:'LENDÁRIO'}
   };
 
   const BLADES = {
@@ -284,9 +286,9 @@
 
   // ---------- estado ----------
   const S = {
-    speedDeg:88, count:14, kerf:0.19, size:0.155, gap:0.22, empty:3, wsUrl:'ws://127.0.0.1:21213/', freeCmd:'!lamina',
+    speedDeg:88, count:14, kerf:0.19, size:0.155, gap:0.10, empty:3, rest:20, capPerLive:1, wsUrl:'ws://127.0.0.1:21213/', freeCmd:'!lamina',
     gifts:DEFAULT_GIFTS.map(g=>({...g})), pool:DEFAULT_POOL.map(p=>p.slice()),
-    tries:0, pops:0, registry:[], feed:[], seq:0
+    tries:0, pops:0, registry:[], feed:[], seq:0, wins:{}
   };
   const RT = { items:[], slots:0, angle:0, dir:1, spin:0, targetSpin:0, blade:null, parts:[], t0:performance.now(),
     flip:0, flipTimer:9000, lastIdx:null };
@@ -872,7 +874,7 @@
         const ang = slotAngle(b);
         burst(CXp+Math.cos(ang)*R, CYp+Math.sin(ang)*R, TIERS[b.tier].base, 48);
         B.hits.push(b); AU.pop();
-        award(B.user, b.prize||b.label, b.tier, b.label);
+        award(B.user, b.prize||b.label, b.tier, b.label, b);
       }
     }
     if (B.hits.length >= spec.pops) B.done = true;
@@ -903,9 +905,19 @@
     pushFeed(`${user} pegou um balão vazio`, '🫥');
     snap();
   }
-  function award(user,label,tier,gift){
+  function award(user,label,tier,gift,ball){
     if (tier==='vazio'){ dud(user); return; }
     AU.win(tier);
+    // prêmio raro entra em descanso, e some da roda até o tempo passar
+    if (ball && (tier==='lendario' || tier==='epico') && S.rest>0){
+      S.wins[ball.label] = (S.wins[ball.label]||0) + 1;
+      const esgotou = S.capPerLive>0 && S.wins[ball.label] >= S.capPerLive;
+      ball.lock = {
+        until: esgotou ? Infinity : Date.now() + S.rest*60000,
+        orig: {label:ball.label, tier:ball.tier, icon:ball.icon, prize:ball.prize},
+        esgotou
+      };
+    }
     S.pops++;
     const e = {id:++S.seq, code:code(), user, label, tier, gift, at:new Date().toISOString()};
     S.registry.unshift(e); renderRegistry();
@@ -995,8 +1007,20 @@
   }
 
   function respawn(b){
+    if (b.lock){
+      const resta = b.lock.until - Date.now();
+      if (b.lock.esgotou || resta > 0){
+        const min = b.lock.esgotou ? 'acabou' : Math.ceil(resta/60000)+' min';
+        b.label = `${b.lock.orig.label} · ${min}`;
+        b.tier='vazio'; b.icon='empty'; b.prize=''; b.alive=true; b.wob=Math.random()*6.28;
+        b.respawn = 8000;   // volta a checar daqui a pouco
+        return;
+      }
+      Object.assign(b, b.lock.orig); b.lock = null;
+      b.alive = true; b.wob = Math.random()*6.28; return;
+    }
     const pool = S.pool.length ? S.pool : DEFAULT_POOL;
-    const same = pool.filter(p=>p[1]===b.tier);
+    const same = pool.filter(p=>p[1]===b.tier && p[1]!=='lendario');
     const p = (same.length?same:pool)[Math.floor(Math.random()*(same.length?same.length:pool.length))];
     b.label=p[0]; b.icon = ICONS[p[2]]?p[2]:'sticker'; b.prize=p[4]||''; b.alive=true; b.wob=Math.random()*6.28;
   }
@@ -1013,10 +1037,37 @@
     }
     return Math.min(100, sum/(2*Math.PI)*100);
   }
+  // chance de um prêmio específico, com escudo e descanso considerados
+  function chanceOf(ball, key){
+    if (!ball || !ball.alive || ball.tier==='vazio' || ball.lock) return 0;
+    const spec = BLADES[key];
+    const w = halfAngle(ball)*kerfOf(spec), lim = halfAngle(ball)*S.gap;
+    const sh = RT.items.filter(x=>x.kind==='shield' && x.host===ball && x.hp>0);
+    const lados = (sh.some(x=>x.side<0)?Math.min(w,lim):w) + (sh.some(x=>x.side>0)?Math.min(w,lim):w);
+    return lados/(2*Math.PI)*100;
+  }
+  const emN = (p, n) => (1 - Math.pow(1 - p/100, n)) * 100;
+
   function renderOdds(){
     const el = document.getElementById('odds');
-    if (el) el.innerHTML = '<div class="odds">' + Object.keys(BLADES).map(k=>
-      `<span>${BLADES[k].ico} ${BLADES[k].name}<b>${chance(k).toFixed(1)}%</b></span>`).join('') + '</div>';
+    if (!el) return;
+    const linhas = Object.keys(BLADES).map(k=>
+      `<span>${BLADES[k].ico} ${BLADES[k].name}<b>${chance(k).toFixed(1)}%</b></span>`).join('');
+    // o prêmio mais raro que está na roda agora
+    const top = RT.items.find(b=>b.kind==='balloon' && b.tier==='lendario' && !b.lock)
+             || RT.items.find(b=>b.kind==='balloon' && b.tier==='epico' && !b.lock);
+    let aviso = '';
+    if (top){
+      const p = chanceOf(top, 'lamina');
+      aviso = `<div style="margin-top:9px;padding-top:9px;border-top:1px solid var(--edge)">
+        <b>${esc(top.label)}</b> com lâmina comum: <b>${p.toFixed(2)}%</b> por tentativa ·
+        <b>${emN(p,100).toFixed(0)}%</b> de sair em 100 presentes ·
+        <b>${emN(p,500).toFixed(0)}%</b> em 500</div>`;
+    } else {
+      aviso = `<div style="margin-top:9px;padding-top:9px;border-top:1px solid var(--edge)">
+        Nenhum prêmio raro na roda agora — todos em descanso.</div>`;
+    }
+    el.innerHTML = '<div class="odds">' + linhas + '</div>' + aviso;
   }
 
   // ---------- interface ----------
@@ -1066,6 +1117,8 @@
     document.getElementById('inSize').value = Math.round(S.size*100);
     document.getElementById('inGap').value  = Math.round(S.gap*100);
     document.getElementById('inEmpty').value = S.empty;
+    document.getElementById('inRest').value = S.rest;
+    document.getElementById('inCap').value = S.capPerLive;
     renderRx();
     renderOdds();
     document.getElementById('iconList').innerHTML =
@@ -1088,6 +1141,8 @@
     S.size = Math.max(.08, Math.min(.30, (+document.getElementById('inSize').value||16)/100));
     S.gap  = Math.max(.05, Math.min(1, (+document.getElementById('inGap').value||30)/100));
     S.empty = Math.max(0, Math.min(10, +document.getElementById('inEmpty').value||0));
+    S.rest  = Math.max(0, Math.min(240, +document.getElementById('inRest').value||0));
+    S.capPerLive = Math.max(0, Math.min(10, +document.getElementById('inCap').value||0));
     S.freeCmd  = document.getElementById('inFree').value.trim() || '!lamina';
     const p = textToPool(document.getElementById('inPool').value);
     if (p.length) S.pool = p;
@@ -1096,7 +1151,8 @@
     buildWheel(); snap(); togglePanel(false);
   };
   document.getElementById('btnReset').onclick = () => {
-    S.tries=0; S.pops=0; S.registry=[]; S.feed=[]; renderFeed(); renderRegistry(); snap();
+    S.tries=0; S.pops=0; S.registry=[]; S.feed=[]; S.wins={};
+    for (const b of RT.items) if (b.kind==='balloon' && b.lock){ Object.assign(b, b.lock.orig); b.lock=null; } renderFeed(); renderRegistry(); snap();
   };
   document.getElementById('btnSim').onclick = () => {
     const g = S.gifts[Math.floor(Math.random()*S.gifts.length)];
@@ -1199,8 +1255,8 @@
   });
 
   // ---------- estado entre versões ----------
-  const state = () => ({speedDeg:S.speedDeg,count:S.count,wsUrl:S.wsUrl,freeCmd:S.freeCmd,
-    gifts:S.gifts,pool:S.pool,tries:S.tries,pops:S.pops,registry:S.registry,feed:S.feed,seq:S.seq});
+  const state = () => ({speedDeg:S.speedDeg,count:S.count,rest:S.rest,capPerLive:S.capPerLive,wsUrl:S.wsUrl,freeCmd:S.freeCmd,
+    gifts:S.gifts,pool:S.pool,tries:S.tries,pops:S.pops,registry:S.registry,feed:S.feed,seq:S.seq,wins:S.wins});
   const snap = () => { try { window.claude?.hot?.snapshot(state); } catch {} };
 
   function start(saved){
