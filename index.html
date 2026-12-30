@@ -223,6 +223,9 @@
         <button class="btn" id="btnConnect" type="button">Conectar</button>
         <button class="btn" id="btnSim" type="button">Simular presente aleatório</button>
       </div>
+      <div id="rx" class="note" style="margin-top:12px;padding:10px 12px;border-radius:10px;
+        background:rgba(255,255,255,.05);border:1px solid var(--edge);font-variant-numeric:tabular-nums;
+        line-height:1.7;font-size:11.5px"></div>
       <p class="note warn" style="margin:12px 0 0">Nesta prévia hospedada o navegador bloqueia WebSocket externo. A conexão só funciona rodando o arquivo salvo no seu PC, como <b>Browser Source</b> no OBS, com o TikFinity aberto na mesma máquina.</p>
     </div>
   </div>
@@ -1063,6 +1066,7 @@
     document.getElementById('inSize').value = Math.round(S.size*100);
     document.getElementById('inGap').value  = Math.round(S.gap*100);
     document.getElementById('inEmpty').value = S.empty;
+    renderRx();
     renderOdds();
     document.getElementById('iconList').innerHTML =
       'Figuras: ' + ICON_KEYS.map(k=>`<code>${k}</code>`).join(' ');
@@ -1121,17 +1125,53 @@
   }
   document.getElementById('btnConnect').onclick = connect;
 
-  // TikFinity: {event:'gift', data:{uniqueId, giftName, diamondCount, repeatEnd}}
-  function handleEvent(msg){
-    const type = msg.event || msg.type, d = msg.data || msg;
-    if (type === 'gift'){
-      if (d.repeatEnd === false) return;
-      fire('@'+(d.uniqueId||d.userId||'viewer'), d.giftName||'Presente',
-           bladeForCoins(+(d.diamondCount||d.coins||1), d.giftName));
-    } else if (type === 'chat' || type === 'comment'){
-      const txt = String(d.comment||d.message||'').trim().toLowerCase();
-      if (txt === S.freeCmd.toLowerCase()) fire('@'+(d.uniqueId||'viewer'), 'lâmina grátis', freeBlade());
+  // TikFinity manda o presente achatado; outras pontes mandam aninhado em gift.*
+  // Os dois formatos são aceitos, e tudo que chega aparece no diagnóstico do painel.
+  const pickField = (d, names) => {
+    for (const n of names){
+      const v = n.split('.').reduce((o,k)=>o&&o[k], d);
+      if (v !== undefined && v !== null && v !== '') return v;
     }
+    return undefined;
+  };
+  function handleEvent(msg){
+    const type = String(msg.event || msg.type || '').toLowerCase();
+    const d = msg.data || msg;
+    logEvent(type || '(sem tipo)', d);
+
+    if (type === 'gift' || type === 'giftmessage'){
+      const repeatEnd = pickField(d, ['repeatEnd','repeat_end','gift.repeat_end']);
+      const streak    = pickField(d, ['giftType','gift_type','gift.gift_type']);
+      // só conta quando a sequência fecha; presente sem sequência cai direto
+      if (repeatEnd === false && (streak === undefined || +streak === 1)) return;
+      const user  = pickField(d, ['uniqueId','unique_id','userId','user.uniqueId','nickname']) || 'viewer';
+      const name  = pickField(d, ['giftName','gift_name','gift.name','giftId']) || 'Presente';
+      const coins = +(pickField(d, ['diamondCount','diamond_count','gift.diamond_count','coins','cost']) || 1);
+      const times = Math.max(1, +(pickField(d, ['repeatCount','repeat_count','comboCount']) || 1));
+      fire('@'+user, times>1 ? `${name} x${times}` : name, bladeForCoins(coins*times, name));
+    } else if (type === 'chat' || type === 'comment' || type === 'chatmessage'){
+      const txt = String(pickField(d, ['comment','message','text','content']) || '').trim().toLowerCase();
+      if (txt === S.freeCmd.toLowerCase())
+        fire('@'+(pickField(d, ['uniqueId','unique_id','userId','nickname'])||'viewer'), 'lâmina grátis', freeBlade());
+    }
+  }
+
+  // diagnóstico: o que a ponte mandou, cru, para quando o formato não bater
+  const RX = {n:0, last:[]};
+  function logEvent(type, d){
+    RX.n++;
+    const keys = Object.keys(d||{}).slice(0,8).join(', ');
+    RX.last.unshift(`${new Date().toLocaleTimeString('pt-BR')} · ${type} · {${keys}}`);
+    RX.last = RX.last.slice(0,6);
+    renderRx();
+  }
+  function renderRx(){
+    const el = document.getElementById('rx');
+    if (!el) return;
+    el.innerHTML = RX.n
+      ? `<b>${RX.n}</b> evento${RX.n>1?'s':''} recebido${RX.n>1?'s':''} · último primeiro<br>`
+        + RX.last.map(l=>`<span>${esc(l)}</span>`).join('<br>')
+      : 'Nenhum evento recebido ainda. Com a live no ar, qualquer presente ou comentário aparece aqui.';
   }
   // a lâmina grátis é igual à melhor lâmina paga: presente muda o espetáculo, não a chance
   const freeBlade = () => {
